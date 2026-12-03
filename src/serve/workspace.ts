@@ -4,7 +4,7 @@ import { ProposalStore } from "../agent/proposals.ts";
 import { agentTools } from "../agent/tools.ts";
 import { configPath, resolveConfig } from "../config.ts";
 import { type WorkspaceDriver, localDriver } from "../git/driver.ts";
-import { ownerOf } from "./gitrecords.ts";
+import { ownerOf } from "../config.ts";
 import { ghReady } from "../git/repo.ts";
 import { open } from "../index.ts";
 import { Store } from "../store.ts";

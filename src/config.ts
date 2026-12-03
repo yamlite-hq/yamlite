@@ -160,16 +160,90 @@ export function readsFile(l: TableLocation, file: string): boolean {
   return claims({ owner: "", path: base, glob: l.glob, tie: false }, f);
 }
 
+// what finding a folder's tables reads of the files under it: the engine reads the disk, a review of a commit
+// reads the paths of the commit's files
+export interface FileTree {
+  // the entries directly in a folder, a link to a folder counted as one; null when the path is no folder
+  list(dir: string): { name: string; folder: boolean }[] | null;
+  // a file's text; null when it is no file or cannot be read
+  read(path: string): string | null;
+}
+
+const diskTree: FileTree = {
+  list(dir) {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+    const out: { name: string; folder: boolean }[] = [];
+    for (const e of entries) {
+      if (!e.isSymbolicLink()) {
+        if (e.isDirectory() || e.isFile()) out.push({ name: e.name, folder: e.isDirectory() });
+        continue;
+      }
+      try {
+        const s = statSync(join(dir, e.name));
+        if (s.isDirectory() || s.isFile()) out.push({ name: e.name, folder: s.isDirectory() });
+      } catch {
+        // a broken link is neither
+      }
+    }
+    return out;
+  },
+  read(path) {
+    try {
+      return readFileSync(path, "utf8");
+    } catch {
+      return null;
+    }
+  },
+};
+
+// the folders and files that file paths relative to root make, with each file's text from read
+function pathTree(root: string, files: readonly string[], read: (file: string) => string | null): FileTree {
+  const folders = new Map<string, Map<string, boolean>>([[root, new Map()]]);
+  const texts = new Map<string, string>();
+  for (const file of files) {
+    const segments = file.split("/").filter((s) => s !== "" && s !== ".");
+    if (segments.length === 0 || segments.includes("..")) continue;
+    let dir = root;
+    segments.forEach((name, i) => {
+      const folder = i < segments.length - 1;
+      folders.get(dir)!.set(name, folder || (folders.get(dir)!.get(name) ?? false));
+      const path = join(dir, name);
+      if (folder && !folders.has(path)) folders.set(path, new Map());
+      if (!folder) texts.set(path, segments.join("/"));
+      dir = path;
+    });
+  }
+  return {
+    list: (dir) => {
+      const entries = folders.get(dir);
+      return entries ? [...entries].map(([name, folder]) => ({ name, folder })) : null;
+    },
+    read: (path) => {
+      const file = texts.get(path);
+      return file === undefined ? null : read(file);
+    },
+  };
+}
+
+const isFileIn = (tree: FileTree, path: string) =>
+  tree.list(dirname(path))?.some((e) => e.name === basename(path) && !e.folder) ?? false;
+
 // a declared location against the folder it is relative to
 function locate(
   where: string,
   l: Exclude<TableLocation, { kind: "default" }>,
   base: string,
   conventional?: { name: string; root: string },
+  tree: FileTree = diskTree,
 ): { path: string; glob: string | null; captures: Capture[] } {
   if (l.kind === "files") return { path: expandPath(l.base, base), glob: l.glob, captures: l.captures };
   const path = expandPath(l.path, base);
-  if ((existsSync(path) && statSync(path).isDirectory()) || !YAML_EXT.test(path)) {
+  if (tree.list(path) !== null || !YAML_EXT.test(path)) {
     const dir = l.path.replace(/^\.\//, "").replace(/^\.$/, "").replace(/\/+$/, "");
     const glob = dir === "" ? YAML_GLOB : `${dir}/${YAML_GLOB}`;
     const isDefault = conventional !== undefined && path === join(conventional.root, conventional.name);
@@ -202,20 +276,14 @@ export function filesOf(root: string, spec: TableSpec): string {
 }
 
 // whether a folder holds files at some depth but no YAML file among them; stops at the first YAML file
-function hasFilesButNoYaml(dir: string): boolean {
+function hasFilesButNoYaml(tree: FileTree, dir: string): boolean {
   let files = false;
   let yaml = false;
   const visit = (d: string) => {
-    let entries: Dirent[];
-    try {
-      entries = readdirSync(d, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
+    for (const e of tree.list(d) ?? []) {
       if (yaml) return;
       if (e.name.startsWith(".") || e.name === "node_modules") continue;
-      if (e.isDirectory()) visit(join(d, e.name));
+      if (e.folder) visit(join(d, e.name));
       else {
         files = true;
         if (YAML_EXT.test(e.name)) yaml = true;
@@ -229,13 +297,9 @@ function hasFilesButNoYaml(dir: string): boolean {
 // a YAML file at the root that holds something other than a list (a lockfile, a tool's settings) is not data,
 // so the conventions make no table of it; yamlite.yaml can still declare one. A file of several documents, as a
 // recent pnpm lockfile is, is no table either, as a table's file is one document
-function notAList(path: string): boolean {
-  let text: string;
-  try {
-    text = readFileSync(path, "utf8");
-  } catch {
-    return false;
-  }
+function notAList(tree: FileTree, path: string): boolean {
+  const text = tree.read(path);
+  if (text === null) return false;
   const docs = parseAllDocuments(text);
   if (Array.isArray(docs) && docs.length > 1) return true;
   const doc = parseDocument(text);
@@ -246,27 +310,19 @@ function notAList(path: string): boolean {
 const ignoredEntry = (name: string, ignore: readonly string[]) =>
   ignore.some((p) => matchesGlob(name, p) || matchesGlob(`${name}/`, p));
 
-function scanRoot(root: string, ignore: readonly string[]): Located[] {
+function scanRoot(tree: FileTree, root: string, ignore: readonly string[]): Located[] {
   const out: Located[] = [];
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
+  for (const entry of tree.list(root) ?? []) {
     const name = entry.name;
     if (name.startsWith(".") || name === "node_modules" || CONFIG_NAMES.includes(name)) continue;
     if (ignoredEntry(name, ignore)) continue;
     const path = join(root, name);
-    let kind: { isDirectory(): boolean; isFile(): boolean } = entry;
-    if (entry.isSymbolicLink()) {
-      try {
-        kind = statSync(path);
-      } catch {
-        continue;
-      }
-    }
-    if (kind.isDirectory()) {
+    if (entry.folder) {
       // Markdown tables are only ever declared; a folder of other files (Markdown notes, images) is no table,
       // while a folder with no files at all still is
-      if (hasFilesButNoYaml(path)) continue;
+      if (hasFilesButNoYaml(tree, path)) continue;
       out.push({ name, path, glob: YAML_GLOB });
-    } else if (kind.isFile() && YAML_EXT.test(name)) {
+    } else if (YAML_EXT.test(name)) {
       out.push({ name: name.replace(YAML_EXT, ""), path, glob: null });
     }
   }
@@ -308,10 +364,10 @@ export function configPath(root: string): string | null {
 }
 
 // a listed table without a path or files lives next to the config: <name>.yaml / <name>.yml if present, else <name>/
-function defaultLocation(root: string, name: string): { path: string; glob: string | null } {
+function defaultLocation(tree: FileTree, root: string, name: string): { path: string; glob: string | null } {
   for (const ext of [".yaml", ".yml"]) {
     const path = join(root, `${name}${ext}`);
-    if (existsSync(path)) return { path, glob: null };
+    if (isFileIn(tree, path)) return { path, glob: null };
   }
   return { path: join(root, name), glob: YAML_GLOB };
 }
@@ -856,6 +912,98 @@ export function toIndex(table: string, raw: unknown, i: number): IndexSpec {
   throw invalid();
 }
 
+// the tables of the folder root: those yamlite.yaml lists, those passed in code, and those the conventions find
+function tablesIn(tree: FileTree, root: string, config: Config, extra: readonly TableInput[]): TableSpec[] {
+  const scanned = scanRoot(tree, root, config.ignore);
+  const declared = new Map<string, Located | TableSpec>();
+  const pathErrors: string[] = [];
+  for (const t of config.tables) {
+    const where = `table "${t.name}": `;
+    const prev = scanned.find((s) => s.name === t.name);
+    let loc: { path: string; glob: string | null; captures: Capture[] };
+    try {
+      loc =
+        t.location.kind !== "default"
+          ? locate(where, t.location, root, { name: t.name, root }, tree)
+          : { ...(prev ?? defaultLocation(tree, root, t.name)), captures: [] };
+    } catch (e) {
+      if (!(e instanceof FolderPathError)) throw e;
+      pathErrors.push(e.message);
+      continue;
+    }
+    const { location: _location, ...rest } = t;
+    declared.set(t.name, {
+      ...rest,
+      ...loc,
+      mode: loc.glob === null ? "list" : "files",
+      persisted: true,
+      exclude: [],
+    });
+  }
+  if (pathErrors.length > 0) throw new Error(pathErrors.join("\n"));
+  for (const t of extra) declared.set(t.name, toSpec(locateInput(t, root), false));
+  // a declared files table covering a folder or file keeps the conventions from making it a table of its own
+  const codecOf = (glob: string | null) => (markdownExt(glob) !== null ? "markdown" : "yaml");
+  const globs = [...declared.values()].filter((d) => d.glob !== null);
+  const covered = (s: Located | TableSpec) =>
+    s.glob !== null
+      ? globs.some((d) => codecOf(d.glob) === codecOf(s.glob) && (s.path === d.path || s.path.startsWith(d.path + sep)))
+      : globs.some((d) => claims({ owner: "", path: d.path, glob: d.glob, tie: false }, s.path));
+  const merged = new Map<string, Located | TableSpec>();
+  for (const s of scanned) {
+    const d = declared.get(s.name);
+    if (d) merged.set(s.name, d);
+    else if (!covered(s) && !(s.glob === null && notAList(tree, s.path))) merged.set(s.name, s);
+  }
+  for (const [name, d] of declared) if (!merged.has(name)) merged.set(name, d);
+  const configFiles = CONFIG_NAMES.map((name) => join(root, name));
+  const ignored = config.ignore.flatMap((glob) =>
+    [glob, `${glob}/**`].map((g): Claim => ({ owner: `ignore entry "${glob}"`, path: root, glob: g, tie: false })),
+  );
+  return checkViewNames(
+    withClaims(
+      [...merged.values()].map((t) => ("mode" in t ? t : toSpec(t, true))),
+      configFiles,
+      ignored,
+    ),
+  );
+}
+
+// the tables yamlite finds in a folder, from yamlite.yaml's text and the paths of the files under the folder, with
+// no file system: a commit's tree, say. files and read take paths relative to the folder; read gives a file's text
+// (only a YAML file directly in the folder is read, to tell a list from other data) or null when it is not at hand,
+// which counts the file as a list. Tables come with paths under root, which ownerOf takes files under
+export function resolveTables(
+  root: string,
+  configText: string,
+  files: readonly string[],
+  read: (file: string) => string | null = () => null,
+): TableSpec[] {
+  return tablesIn(pathTree(root, files, read), root, parseConfig(configText), []);
+}
+
+// the table that reads a file, and the record key a files table gives it; null for a file no table reads
+export function ownerOf(tables: readonly TableSpec[], file: string): { spec: TableSpec; key: string | null } | null {
+  for (const t of tables) {
+    if (t.mode === "list") {
+      if (t.path === file) return { spec: t, key: null };
+      continue;
+    }
+    if (!claims({ owner: t.name, path: t.path, glob: t.glob, tie: false }, file)) continue;
+    if (t.exclude.some((c) => claims(c, file))) continue;
+    const rel = relative(t.path, file);
+    if (rel.startsWith("..") || isAbsolute(rel)) continue;
+    return {
+      spec: t,
+      key: rel
+        .split(sep)
+        .join("/")
+        .replace(/\.[^./]+$/, ""),
+    };
+  }
+  return null;
+}
+
 export function resolveConfig(opts: OpenOptions, { requireConfig = true } = {}): ResolvedConfig {
   if (opts.root !== undefined) {
     const root = resolve(opts.root);
@@ -864,61 +1012,7 @@ export function resolveConfig(opts: OpenOptions, { requireConfig = true } = {}):
       throw new Error(`no yamlite.yaml in ${root}; run "yamlite init" to create it`);
     }
     const config = readRootConfig(root, opts.configText);
-    const scanned = scanRoot(root, config.ignore);
-    const declared = new Map<string, Located | TableSpec>();
-    const pathErrors: string[] = [];
-    for (const t of config.tables) {
-      const where = `table "${t.name}": `;
-      const prev = scanned.find((s) => s.name === t.name);
-      let loc: { path: string; glob: string | null; captures: Capture[] };
-      try {
-        loc =
-          t.location.kind !== "default"
-            ? locate(where, t.location, root, { name: t.name, root })
-            : { ...(prev ?? defaultLocation(root, t.name)), captures: [] };
-      } catch (e) {
-        if (!(e instanceof FolderPathError)) throw e;
-        pathErrors.push(e.message);
-        continue;
-      }
-      const { location: _location, ...rest } = t;
-      declared.set(t.name, {
-        ...rest,
-        ...loc,
-        mode: loc.glob === null ? "list" : "files",
-        persisted: true,
-        exclude: [],
-      });
-    }
-    if (pathErrors.length > 0) throw new Error(pathErrors.join("\n"));
-    for (const t of opts.tables ?? []) declared.set(t.name, toSpec(locateInput(t, root), false));
-    // a declared files table covering a folder or file keeps the conventions from making it a table of its own
-    const codecOf = (glob: string | null) => (markdownExt(glob) !== null ? "markdown" : "yaml");
-    const globs = [...declared.values()].filter((d) => d.glob !== null);
-    const covered = (s: Located | TableSpec) =>
-      s.glob !== null
-        ? globs.some(
-            (d) => codecOf(d.glob) === codecOf(s.glob) && (s.path === d.path || s.path.startsWith(d.path + sep)),
-          )
-        : globs.some((d) => claims({ owner: "", path: d.path, glob: d.glob, tie: false }, s.path));
-    const merged = new Map<string, Located | TableSpec>();
-    for (const s of scanned) {
-      const d = declared.get(s.name);
-      if (d) merged.set(s.name, d);
-      else if (!covered(s) && !(s.glob === null && notAList(s.path))) merged.set(s.name, s);
-    }
-    for (const [name, d] of declared) if (!merged.has(name)) merged.set(name, d);
-    const configFiles = CONFIG_NAMES.map((name) => join(root, name));
-    const ignored = config.ignore.flatMap((glob) =>
-      [glob, `${glob}/**`].map((g): Claim => ({ owner: `ignore entry "${glob}"`, path: root, glob: g, tie: false })),
-    );
-    const tables = checkViewNames(
-      withClaims(
-        [...merged.values()].map((t) => ("mode" in t ? t : toSpec(t, true))),
-        configFiles,
-        ignored,
-      ),
-    );
+    const tables = tablesIn(diskTree, root, config, opts.tables ?? []);
     return {
       db: opts.db ? expandPath(opts.db, process.cwd()) : join(root, ".yamlite", "db.sqlite"),
       stateDir: opts.stateDir ? expandPath(opts.stateDir, process.cwd()) : join(root, ".yamlite"),
