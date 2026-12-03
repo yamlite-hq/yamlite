@@ -1,9 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { join, relative } from "node:path";
 import { isMap, isSeq, parseDocument } from "yaml";
+import { ownerOf } from "../config.ts";
 import { fieldChanges } from "../githistory.ts";
 import type { WorkspaceDriver } from "../git/driver.ts";
-import { claims } from "../source/files.ts";
 import { PARSE_OPTIONS } from "../source/yamldoc.ts";
 import { own, type Rec, type TableSpec } from "../types.ts";
 import { extractor } from "./routes/history.ts";
@@ -19,27 +19,6 @@ export interface RecordChange {
   // the record at HEAD and in the file now, for showing the change
   before: Rec | null;
   after: Rec | null;
-}
-
-export function ownerOf(tables: readonly TableSpec[], file: string): { spec: TableSpec; key: string | null } | null {
-  for (const t of tables) {
-    if (t.mode === "list") {
-      if (t.path === file) return { spec: t, key: null };
-      continue;
-    }
-    if (!claims({ owner: t.name, path: t.path, glob: t.glob, tie: false }, file)) continue;
-    if (t.exclude.some((c) => claims(c, file))) continue;
-    const rel = relative(t.path, file);
-    if (rel.startsWith("..") || isAbsolute(rel)) continue;
-    return {
-      spec: t,
-      key: rel
-        .split(sep)
-        .join("/")
-        .replace(/\.[^./]+$/, ""),
-    };
-  }
-  return null;
 }
 
 const currentContent = (root: string, rootPath: string): string | null => {
